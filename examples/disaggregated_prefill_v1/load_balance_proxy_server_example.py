@@ -11,7 +11,7 @@
 #
 # Features:
 # - Load balances requests to multiple prefiller and decoder servers.
-# - Supports OpenAI-compatible /v1/completions and /v1/chat/completions endpoints.
+# - Supports /v1/completions, /v1/chat/completions and stateless /v1/responses.
 # - Streams responses from backend servers to clients.
 #
 # Prerequisites:
@@ -146,6 +146,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from uvicorn.supervisors import Multiprocess
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
+RESPONSES_API = "/responses"
 
 
 class SSEFrame(NamedTuple):
@@ -306,6 +307,65 @@ def update_cached_tokens_in_chunk(chunk_json: dict, cached_tokens: int | None) -
 def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
+
+
+class InvalidPrefillTransferError(RuntimeError):
+    """The prefiller did not return the metadata needed for remote decode."""
+
+
+def responses_prefill_metadata(response: httpx.Response) -> tuple[dict, int | None]:
+    # A one-token prefill normally has status=incomplete. The transfer
+    # metadata, not the Responses status, tells us whether D can fetch KV.
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise InvalidPrefillTransferError from exc
+    kv = body.get("kv_transfer_params") if isinstance(body, dict) else None
+    peer_fields = ("remote_engine_id", "remote_host", "remote_port", "remote_request_id", "remote_block_ids")
+    if (
+        not isinstance(kv, dict)
+        or kv.get("do_remote_prefill") is not True
+        or kv.get("do_virtual")
+        or any(kv.get(field) is None for field in peer_fields)
+    ):
+        raise InvalidPrefillTransferError
+    usage = body.get("usage")
+    details = usage.get("input_tokens_details") if isinstance(usage, dict) else None
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    return kv, cached if isinstance(cached, int) else None
+
+
+def encode_responses_frame(frame: SSEFrame, cached_tokens: int | None) -> bytes:
+    """Preserve native Responses events, rewriting only reported cache usage."""
+    if frame.payload is None or cached_tokens is None:
+        return frame.raw
+    document = frame.payload.get("response") if frame.is_sse else frame.payload
+    usage = document.get("usage") if isinstance(document, dict) else None
+    if not isinstance(usage, dict):
+        return frame.raw
+    details = usage.get("input_tokens_details")
+    if not isinstance(details, dict):
+        details = {}
+        usage["input_tokens_details"] = details
+    details["cached_tokens"] = cached_tokens
+    per_turn = details.get("cached_tokens_per_turn")
+    if isinstance(per_turn, list) and len(per_turn) == 1:
+        details["cached_tokens_per_turn"] = [cached_tokens]
+    data = encode_response_chunk(frame.payload, False)
+    if not frame.is_sse:
+        return data
+    # Retain event, id, retry, comments and the backend's line endings.
+    # A multi-line data field becomes one JSON line.
+    lines = frame.raw.splitlines(keepends=True)
+    output = bytearray()
+    for line in lines:
+        if line.startswith(b"data:"):
+            if data:
+                output.extend(b"data: " + data + (b"\r\n" if line.endswith(b"\r\n") else b"\n"))
+                data = b""
+        else:
+            output.extend(line)
+    return bytes(output)
 
 
 class IncompleteNonStreamResponseError(RuntimeError):
@@ -973,7 +1033,7 @@ def auth_headers(request_id: str) -> dict[str, str]:
     }
 
 
-def build_prefill_request(req_data: dict) -> dict:
+def build_prefill_request(req_data: dict, api: str) -> dict:
     payload = req_data.copy()
     payload["kv_transfer_params"] = {
         "do_remote_decode": True,
@@ -984,11 +1044,19 @@ def build_prefill_request(req_data: dict) -> dict:
         "remote_port": None,
     }
     payload["stream"] = False
+    payload.pop("stream_options", None)
+    if api == RESPONSES_API:
+        # The connector exports KV on a length-capped finish. Responses
+        # has no min_tokens, so suppress early stops on P only.
+        payload["max_output_tokens"] = 1
+        payload["ignore_eos"] = True
+        payload.pop("stop", None)
+        payload.pop("stop_token_ids", None)
+        return payload
     payload["max_tokens"] = 1
     payload["min_tokens"] = 1
     if "max_completion_tokens" in payload:
         payload["max_completion_tokens"] = 1
-    payload.pop("stream_options", None)
     return payload
 
 
@@ -1000,7 +1068,7 @@ async def send_request_to_service(
     max_retries: int = 3,
     base_delay: float = 0.2,
 ):
-    req_data = build_prefill_request(req_data)
+    req_data = build_prefill_request(req_data, endpoint)
     headers = auth_headers(request_id)
     max_attempts = max(1, max_retries)
     for attempt in range(1, max_attempts + 1):
@@ -1128,15 +1196,17 @@ async def assign_instances(
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
         )
+        if api == RESPONSES_API:
+            req_data["kv_transfer_params"], prefiller_cached_tokens = responses_prefill_metadata(response)
+        else:
+            response_json = response.json()
+            kv_transfer_params = response_json.get("kv_transfer_params", {})
+            if kv_transfer_params:
+                req_data["kv_transfer_params"] = kv_transfer_params
+            prefiller_cached_tokens = extract_cached_tokens(response_json)
     except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         raise
-
-    response_json = response.json()
-    kv_transfer_params = response_json.get("kv_transfer_params", {})
-    if kv_transfer_params:
-        req_data["kv_transfer_params"] = kv_transfer_params
-    prefiller_cached_tokens = extract_cached_tokens(response_json)
 
     decoder_key = None
     try:
@@ -1193,12 +1263,13 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
             yield chunk
 
 
-async def handle_completions_impl(api: str, request: Request):
+async def handle_completions_impl(api: str, request: Request, req_data: dict | None = None):
     runtime = get_runtime()
     args = get_global_args()
     request_released = False
     try:
-        req_data = await request.json()
+        if req_data is None:
+            req_data = await request.json()
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
             req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
@@ -1207,7 +1278,7 @@ async def handle_completions_impl(api: str, request: Request):
         request_length = len(req_body)
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
         stream_flag = bool(req_data.get("stream", False))
-        chat_flag = "messages" in req_data
+        chat_flag = api == "/chat/completions" and "messages" in req_data
         # A streaming frame may carry several tokens (--stream-interval > 1),
         # while the non-streaming count comes from usage.completion_tokens, so
         # the unit is spelled out in the log field name.
@@ -1317,6 +1388,22 @@ async def handle_completions_impl(api: str, request: Request):
                         )
                     async with aclosing(iter_response_frames(gen)) as frames:
                         async for frame in frames:
+                            if api == RESPONSES_API:
+                                # Lifecycle events precede KV transfer. Keep the
+                                # reservation until D produces output or finishes.
+                                if not stream_flag:
+                                    if frame.is_sse or not frame.payload or frame.payload.get("object") != "response":
+                                        continue
+                                    received_document = True
+                                if (
+                                    not released_kv
+                                    and frame.payload
+                                    and frame.payload.get("type")
+                                    not in ("response.created", "response.in_progress", "response.queued")
+                                ):
+                                    await release_prefill_kv_once()
+                                yield encode_responses_frame(frame, reported_prefiller_cached_tokens)
+                                continue
                             if not released_kv and frame.raw:
                                 await release_prefill_kv_once()
                             if frame.payload is None:
@@ -1420,6 +1507,8 @@ async def handle_completions_impl(api: str, request: Request):
                                 continue
                             yield out_chunk
                     if not stream_flag and not retry:
+                        if api == RESPONSES_API and received_document:
+                            return
                         # A frame that only becomes complete at EOF (no trailing
                         # blank line) is flushed by iter_response_frames, so its
                         # content and retry signal are merged by the loop above.
@@ -1480,6 +1569,17 @@ async def handle_completions_impl(api: str, request: Request):
         async for chunk in generate_stream():
             full_response += chunk
         return Response(content=full_response, media_type="application/json")
+    except InvalidPrefillTransferError:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error": {
+                    "message": "Prefill backend did not return usable KV transfer parameters",
+                    "type": "upstream_error",
+                    "code": "prefill_transfer_unavailable",
+                }
+            },
+        )
     except Exception as e:
         import traceback
 
@@ -1489,6 +1589,17 @@ async def handle_completions_impl(api: str, request: Request):
         if not request_released and "instance_info" in locals():
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
+        if isinstance(e, httpx.RequestError) and "instance_info" not in locals():
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": "Prefill backend request failed",
+                        "type": "upstream_error",
+                        "code": "prefill_backend_unavailable",
+                    }
+                },
+            )
         if isinstance(e, IncompleteNonStreamResponseError):
             return JSONResponse(
                 status_code=502,
@@ -1564,6 +1675,30 @@ async def handle_completions(request: Request):
 @with_cancellation
 async def handle_chat_completions(request: Request):
     return await handle_completions_impl("/chat/completions", request)
+
+
+@app.post("/v1/responses")
+@with_cancellation
+async def handle_responses(request: Request, payload: dict):
+    # History is process-local and a subsequent request can land on a
+    # different P/D pair. Reject stateful operations before reserving KV.
+    for param in ("background", "store", "previous_response_id", "conversation"):
+        value = payload.get(param)
+        if value is None or (param in ("background", "store") and value is False):
+            continue
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "message": f"The stateless PD proxy does not support {param}. Send history in input.",
+                    "type": "invalid_request_error",
+                    "param": param,
+                }
+            },
+        )
+    # vLLM defaults to store=True. Neither P nor D owns conversation state.
+    payload["store"] = False
+    return await handle_completions_impl(RESPONSES_API, request, payload)
 
 
 async def handle_models_impl():

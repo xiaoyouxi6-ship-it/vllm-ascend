@@ -220,6 +220,7 @@ def _create_mock_backend_app():
     @app.post("/__set_script__")
     async def set_script(req: Request):
         data = await req.json()
+        app.state.requests = []
         items = [_dec_val(it) for it in data.get("items", [])]
         queue.set([ScriptItem(**it) if isinstance(it, dict) else it for it in items])
         return {"ok": True}
@@ -236,9 +237,16 @@ def _create_mock_backend_app():
         if item.mid_stream_error and emitted >= item.error_after:
             raise ConnectionError(item.mid_stream_error)
 
+    @app.get("/__requests__")
+    async def requests():
+        return app.state.requests
+
+    @app.post("/v1/responses")
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
     async def handle(req: Request):
+        if req.url.path == "/v1/responses":
+            app.state.requests.append(await req.json())
         item = queue.pop()
         if item.kind == "json":
             if isinstance(item.body, dict):
@@ -346,6 +354,121 @@ def proxy_server(request):
 # --------------------------------------------------------------------------- #
 # Tests — HTTP behavior only (no internal function calls)
 # --------------------------------------------------------------------------- #
+def _responses_requests(port: int) -> list[dict]:
+    return httpx.get(f"http://127.0.0.1:{port}/__requests__").raise_for_status().json()
+
+
+@pytest.fixture
+def responses_prefill():
+    kv = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "p",
+        "remote_host": "127.0.0.1",
+        "remote_port": 30000,
+        "remote_request_id": "prefill-1",
+        "remote_block_ids": [[4, 5]],
+    }
+    return {"status": "incomplete", "kv_transfer_params": kv, "usage": {"input_tokens_details": {"cached_tokens": 7}}}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_pd_handoff(proxy_server, responses_prefill, stream):
+    prefill = responses_prefill
+    kv = prefill["kv_transfer_params"]
+    _set_script(MOCK_PREFILL_PORT, [{"body": prefill}])
+    payload = {
+        "model": MODEL,
+        "input": [{"role": "user", "content": "hi"}] if stream else "hi",
+        "instructions": "Answer briefly",
+        "tools": [{"type": "function", "name": "lookup"}],
+        "stream": stream,
+        "max_output_tokens": 32,
+        "stop_token_ids": [42],
+    }
+    result = {
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "output": [{"type": "function_call", "name": "lookup", "arguments": "{}"}],
+        "usage": {"input_tokens_details": {"cached_tokens": 0}, "output_tokens": 12},
+    }
+    if stream:
+        prefix = (
+            b'event: response.created\ndata: {"type":"response.created"}\n\n'
+            b'event: response.reasoning_text.delta\ndata: {"type":"response.reasoning_text.delta","delta":"a"}\n\n'
+        )
+        terminal = {"type": "response.completed", "sequence_number": 7, "response": result}
+        event = b"id: 7\r\nevent: response.completed\r\ndata: " + json.dumps(terminal).encode() + b"\r\n\r\n"
+        reply = {"kind": "stream", "chunks": [prefix[:3], prefix[3:] + event[:70], event[70:]]}
+    else:
+        reply = {"body": result}
+    _set_script(MOCK_DECODE_PORT, [reply])
+    response = httpx.post(f"{proxy_server}/v1/responses", json=payload).raise_for_status()
+    [p] = _responses_requests(MOCK_PREFILL_PORT)
+    assert p.pop("kv_transfer_params")["do_remote_decode"] is True
+    expected = {**payload, "stream": False, "max_output_tokens": 1, "ignore_eos": True, "store": False}
+    expected.pop("stop_token_ids")
+    assert p == expected
+    assert _responses_requests(MOCK_DECODE_PORT) == [{**payload, "store": False, "kv_transfer_params": kv}]
+    result["usage"]["input_tokens_details"]["cached_tokens"] = 7
+    if stream:
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.content.startswith(prefix + b"id: 7\r\nevent: response.completed\r\ndata: ")
+        assert json.loads(response.content[len(prefix) :].split(b"data: ", 1)[1]) == terminal
+    else:
+        assert response.json() == result
+
+
+@pytest.mark.parametrize("field,value", [("background", True), ("previous_response_id", "resp_1"), ("store", True)])
+def test_responses_rejects_state_before_scheduling(proxy_server, field, value):
+    _set_script(MOCK_PREFILL_PORT, [])
+    response = httpx.post(f"{proxy_server}/v1/responses", json={"model": MODEL, "input": "hi", field: value})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == field
+    assert not _responses_requests(MOCK_PREFILL_PORT)
+
+
+@pytest.mark.parametrize(
+    "prefill", [{"status": "incomplete"}, {"kv_transfer_params": {"do_remote_prefill": True}}, b"{"]
+)
+def test_responses_invalid_handoff_skips_decode(proxy_server, prefill):
+    _set_script(MOCK_PREFILL_PORT, [{"body": prefill}])
+    _set_script(MOCK_DECODE_PORT, [])
+    response = httpx.post(f"{proxy_server}/v1/responses", json={"model": MODEL, "input": "hi"})
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "prefill_transfer_unavailable"
+    assert not _responses_requests(MOCK_DECODE_PORT)
+    assert httpx.get(f"{proxy_server}/healthcheck").json()["request_num"] == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_upstream_error(proxy_server, responses_prefill, stream):
+    error = {"error": {"type": "invalid_request_error", "message": "invalid input"}}
+    _set_script(MOCK_PREFILL_PORT, [{"body": responses_prefill}])
+    _set_script(MOCK_DECODE_PORT, [{"status": 400, "body": error}])
+    response = httpx.post(f"{proxy_server}/v1/responses", json={"model": MODEL, "input": "hi", "stream": stream})
+    assert response.status_code == 400
+    assert response.json() == error
+
+
+def test_responses_disconnect_after_created(proxy_server, responses_prefill):
+    _set_script(MOCK_PREFILL_PORT, [{"body": responses_prefill}])
+    created = b'event: response.created\ndata: {"type":"response.created"}\n\n'
+    _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [created], "chunk_delay": 10}])
+    payload = {"model": MODEL, "input": "hi", "stream": True, "store": False}
+    with httpx.Client(base_url=proxy_server) as client:
+        with client.stream("POST", "/v1/responses", json=payload) as response:
+            lines = response.iter_lines()
+            assert next(lines) == "event: response.created"
+            assert client.get("/healthcheck").json()["request_num"] == 1
+        # The decoder is still waiting. Disconnect must release the request
+        # before the delayed EOF, even when no output token has arrived.
+        deadline = time.monotonic() + 3
+        while client.get("/healthcheck").json()["request_num"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+
 def test_normal_nonstream(proxy_server):
     """Normal non-streaming request returns 200 + content."""
     _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "status": 200, "chunks": [_sse("hello"), DONE]}])

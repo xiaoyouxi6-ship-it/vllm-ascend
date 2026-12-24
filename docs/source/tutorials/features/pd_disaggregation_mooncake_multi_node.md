@@ -1297,19 +1297,11 @@ We provide two different proxy implementations with distinct request routing beh
 
 - **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector. [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
-!!! warning "Proxy API compatibility"
+!!! note "Proxy API compatibility"
 
-    Both example proxies expose generation routes for `POST /v1/completions` and
-    `POST /v1/chat/completions` only. Neither supports the OpenAI Responses API
-    (`POST /v1/responses`) nor the Anthropic Messages API (`POST /v1/messages`).
-    These unsupported routes return HTTP 404; the proxies do not forward them
-    to the backend or translate their request and response formats.
+    Both proxies support `POST /v1/completions` and `POST /v1/chat/completions`. The non-layerwise proxy also supports [stateless Responses requests](pd_disaggregation_mooncake_single_node.md#83-stateless-responses) with JSON or streaming output when both backends support `POST /v1/responses` and KV transfer. Send the full history in `input` and set `store` to `false`.
 
-    Backend vLLM support for these APIs does not make them available through the
-    proxies. Configure clients to use Completions or Chat Completions; changing
-    only the base URL of a Responses or Messages client is insufficient.
-    The `messages` field in a Chat Completions request is distinct from the
-    unsupported `/v1/messages` endpoint.
+    The layerwise proxy returns HTTP 404 for `POST /v1/responses`. Both proxies return HTTP 404 for the Anthropic Messages endpoint (`POST /v1/messages`).
 
 === "Layerwise"
 

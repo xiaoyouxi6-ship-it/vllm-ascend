@@ -231,19 +231,9 @@ If you want to run "2P1D" (two Prefiller and one Decoder), please set `ASCEND_RT
 
 Run a proxy server on the same node with the prefiller service instance. You can get the proxy program in the repository's examples: [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
-!!! warning "Proxy API compatibility"
+!!! note "Proxy API compatibility"
 
-    The example proxy exposes generation routes for `POST /v1/completions` and
-    `POST /v1/chat/completions` only. It does **not** support the OpenAI Responses
-    API (`POST /v1/responses`) or the Anthropic Messages API (`POST /v1/messages`).
-    These unsupported routes return HTTP 404; the proxy does not forward them
-    to the backend or translate their request and response formats.
-
-    Backend vLLM support for these APIs does not make them available through the
-    proxy. Configure clients to use Completions or Chat Completions; changing
-    only the base URL of a Responses or Messages client is insufficient.
-    The `messages` field in a Chat Completions request is distinct from the
-    unsupported `/v1/messages` endpoint.
+    The proxy supports `POST /v1/completions`, `POST /v1/chat/completions` and stateless `POST /v1/responses`. Both backends must support the requested API and KV transfer. The Anthropic Messages endpoint (`POST /v1/messages`) returns HTTP 404.
 
 ```shell
 python load_balance_proxy_server_example.py \
@@ -315,3 +305,15 @@ curl http://192.0.0.1:8080/v1/chat/completions \
         "temperature": 0
     }'
 ```
+
+### 8.3 Stateless Responses
+
+Send the full conversation in `input` and omit `store` or set it to `false`. Set `stream` to `false` for a single JSON response. The proxy rejects `store: true`, `background: true`, `conversation` and `previous_response_id` with HTTP 400. Retrieval and cancellation by response ID are unavailable.
+
+```shell
+curl -N http://192.0.0.1:8080/v1/responses \
+    -H "Content-Type: application/json" \
+    -d '{"model":"qwen25vl","input":"What is prefill?","max_output_tokens":64,"store":false,"stream":true}'
+```
+
+Prefill requests use one output token. A prefill response with `status: incomplete` is expected when it reaches that limit. If the prefiller fails to return KV transfer metadata for remote prefill, the proxy returns HTTP 502. If a Responses stream is interrupted, resend the full input. The proxy does not resume partial Responses output after recomputation.
