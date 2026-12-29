@@ -281,6 +281,58 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_value) == 0
 
 
+@pytest.mark.parametrize(
+    ("device_type", "layout", "head_size", "dtype", "contiguous"),
+    [
+        (AscendDeviceType.A3, KVCacheLayout.LBHNC, 128, torch.bfloat16, True),
+        (AscendDeviceType.A3, KVCacheLayout.LBHNC, 128, torch.float16, True),
+        (AscendDeviceType.A3, KVCacheLayout.LBNHC, 128, torch.bfloat16, False),
+        (AscendDeviceType.A3, KVCacheLayout.LBHNC, 64, torch.bfloat16, False),
+        (AscendDeviceType.A5, KVCacheLayout.LBHNC, 128, torch.bfloat16, False),
+        (AscendDeviceType.A2, KVCacheLayout.LBHNC, 128, torch.bfloat16, False),
+    ],
+)
+def test_fia_paged_cache_layout(monkeypatch, device_type, layout, head_size, dtype, contiguous):
+    name = "model.layers.0.self_attn.attn"
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=8, head_size=head_size, dtype=dtype)
+    num_blocks = 3
+    size = num_blocks * spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[_make_kv_cache_tensor(size, [name], spec.page_size_bytes)],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=layout.name),
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(), runner_type="generate", use_mla=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        quant_config=None,
+    )
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.vllm_config = vllm_config
+    impl.sliding_window = None
+    layer = SimpleNamespace(impl=impl, get_attn_backend=lambda: AscendAttentionBackend, num_heads=16)
+    _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled=False)
+    vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    monkeypatch.setattr(attention_utils, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {name: layer})
+    monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: vllm_config)
+
+    key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [spec.block_size])[name]
+    fia_key, fia_value, block_size = impl._get_kv_cache_view(key, value)
+    assert block_size == spec.block_size
+    for cache in (fia_key, fia_value):
+        assert cache.is_contiguous() == contiguous
+        assert cache.stride(0) == cache[0].numel() * (1 if contiguous else 2)
+    key[1].fill_(3)
+    value[2].fill_(5)
+    assert torch.all(fia_key[1] == 3) and torch.all(fia_value[2] == 5)
+    assert torch.count_nonzero(fia_key[2]) == torch.count_nonzero(fia_value[1]) == 0
+
+
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
     # This placement test uses miniature pages rather than a real kernel size.
     monkeypatch.setattr(SparseAttentionBackend, "get_supported_kernel_block_sizes", staticmethod(lambda spec=None: [2]))

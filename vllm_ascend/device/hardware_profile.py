@@ -351,6 +351,9 @@ class HardwareProfile:
     # Operator availability alone does not determine which model route to use.
     flash_attn_npu_3_models: frozenset[FlashAttentionNpu3Model] = frozenset()
 
+    # Unquantized head sizes for which paged FIA requires contiguous 4-D HND K/V.
+    contiguous_hnd_fia_head_sizes: frozenset[int] = frozenset()
+
     # A5 streams rank contributions across eight output rows per tile.
     dcp_head_scatter_mode: int = DCP_HEAD_SCATTER_SINGLE_ROW
 
@@ -482,6 +485,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            contiguous_hnd_fia_head_sizes=frozenset({128}),
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),
