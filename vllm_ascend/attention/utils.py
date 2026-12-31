@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVQuantMode,
     MLAAttentionSpec,
 )
 
@@ -428,17 +429,33 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig) ->
 
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
-    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
+    """Select separate K/V allocations for PA or a paged FIA layout that requires them."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
+    if (
+        type(impl) is not AscendAttentionBackendImpl
+        or impl.sliding_window is not None
+        or getattr(vllm_config.model_config, "runner_type", None) == "pooling"
+        or spec.page_size_bytes != spec.real_page_size_bytes
+    ):
+        return False
+    if using_paged_attention(None, vllm_config):
+        return True
+
+    # TODO(#27699): Remove the split allocation once FIA accepts strided 4-D HND
+    # pages on the affected stack. The 3-D token-major path can keep its stride.
     return (
-        type(impl) is AscendAttentionBackendImpl
-        and impl.sliding_window is None
-        and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
-        and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config)
+        spec.head_size in get_current_hardware_profile().contiguous_hnd_fia_head_sizes
+        and impl.use_bnsd_kv_cache
+        and spec.dtype in (torch.float16, torch.bfloat16)
+        and spec.kv_quant_mode == KVQuantMode.NONE
+        and spec.head_size == spec.head_size_v
+        # The split allocator expects one unpacked K/V pair per token and head.
+        and spec.tokens_per_state == 1
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
     )
 
 
